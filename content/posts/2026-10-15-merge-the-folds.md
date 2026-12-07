@@ -10,9 +10,9 @@ math: true
 
 [Last time](/posts/2026-09-28-fold-dont-compress/) I argued that an agent should not wait for the context window to fill. When a unit of work closes, the model says so, and the host replaces that unit's turns with a short result and archives the originals to disk. I called it a fold, and I left compaction in place as the emergency path.
 
-This post is about what the prompt looks like after a few hundred folds. Each closed unit now stands in the prompt as one **title**: a single line, about 60 tokens, saying what the unit was and how it ended. The rest of the fold result from the last post, the user's words and the model's closing message, stays with the archive on disk. So after enough folds the prompt has three parts: the standing part (system prompt and tool list), a flat list of titles, one per closed unit, oldest first, and the open tail where the work is happening.
+This post is about what the prompt looks like after a few hundred folds. Each closed unit now stands in the prompt as one **title**: a single line, about 85 tokens once its fold number and line range are included, saying what the unit was and how it ended. The rest of the fold result from the last post, the user's words and the model's closing message, stays with the archive on disk. So after enough folds the prompt has three parts: the standing part (system prompt and tool list), a flat list of titles, one per closed unit, oldest first, and the open tail where the work is happening.
 
-The list grows by one line per unit and never shrinks. My longest session so far has 455 closed units. Its title list is 82 KB, about 23k tokens, and it sits in front of every request. That is still under the cap I give it, a tenth of the context window, so no real session has yet needed what this post describes. But a session that runs for long enough will, and the mechanism has to be right before that happens, because the cost of getting it wrong is paid on every request.
+The list grows by one line per unit and never shrinks. At first I gave it an uncapped tenth of the model's effective context cap, and an earlier 455-unit session (82 KB of titles) sat below that without a single merge. Then a 581-unit session on a 400k-token cap let the title list climb to 537 lines — 131 KB, over 40k tokens — before merging even started. Together with the system prompt, tools, and recent detail, that baseline pushed routine requests over 200k long-context pricing tiers and into earlier compaction. A session that runs long enough needs the cover bounded hard, and the mechanism has to be right, because the cost of getting it wrong is paid on every request.
 
 The only move that shortens the list is a **merge**: replace a few adjacent titles with one line that stands for them. Everything that follows is about three questions that one move raises. *When* do you merge, *which* lines, and *into what shape*. The answers come from the prompt-cache cost model, from two measurements on real sessions, and from a piece of structure that makes the whole thing cheap. The rule that comes out is small enough that I wrote it in Bend, a language whose checker verifies proofs, and proved its promises.
 
@@ -46,7 +46,7 @@ Two things in that table decided the *when*.
 
 Folding at close is the cheapest schedule, by 18% over compaction, and folding from the front when forced is the most expensive by far. Position is everything, exactly as the cost model says. More rewrites, each at the tail, beat fewer rewrites at the front.
 
-The third row is the one I had been afraid of. Merging titles changed the bill by under 1% and added **zero** rewrites. The reason is that a merge was scheduled on the same event as a close. A close already rewrites the tail of the prompt, and the cover is right in front of the tail. So a merge that rides on a close pays only for the rest of the cover, which is capped at a tenth of the window. A merge on a turn of its own would pay for the tail again.
+The third row is the one I had been afraid of. Merging titles changed the bill by under 1% and added **zero** rewrites. The reason is that a merge was scheduled on the same event as a close. A close already rewrites the tail of the prompt, and the cover is right in front of the tail. So a merge that rides on a close pays only for the rest of the cover, which is capped at a small slice of the window (at most 5% of the effective cap, with a hard ceiling of 128 lines). A merge on a turn of its own would pay for the tail again.
 
 So: **merge only when a unit closes.** Never on a turn of its own.
 
@@ -96,7 +96,7 @@ Three findings, and they set the other two answers.
 
 **The cost is the block's size, and nothing else.** With no merging at all, the found rate is flat across age: no trend over nine age bins, from the newest units to the oldest. Once lines are merged, the misses sit exactly where the blocks are. The schedule chooses *which* units pay the price, not how big it is. Past 64 units a line is a label with nothing behind it. And the loss grows steeply with size: going from 1 to 2 units costs four points, from 8 to 16 costs fourteen, from 64 to 128 costs everything. One big block loses more than many small ones put together.
 
-**A bigger budget is better, and cheap.** Capping the cover at a size and merging down to fit, the found rate rose from 29% at a 1 KB cap to 69% at 128 KB with no plateau. The cover's share of the session's prompt spend was under 1% at every cap from 8 KB up, because the cover is almost always a cache hit. Money does not decide the budget. But there is a floor: at a 2 KB cap the 455-unit session rewrote its cover 94 times, once every five closes. Why is in the section on the floor below.
+**A bigger budget helps, up to a sharp knee.** Capping the cover at a size and merging down to fit, the found rate rose from 29% at a 1 KB cap to 64% at 32 KB (~120 lines), then only to 69% at 128 KB (~480 lines): four times the tokens bought five points of blind lookup, and the model still has grep over the archive. The cover's own cached reads are cheap (under 1% of prompt spend in isolation), but an uncapped cover that swells to 30k–40k tokens inflates the baseline of every turn, pushing long sessions across 200k long-context pricing tiers and into earlier compaction. What actually matters in the table above is staying at width 4 (62%) instead of crossing the width-8 cliff (40%). And at the other end there is a floor: at a 2 KB cap the 455-unit session rewrote its cover 94 times, once every five closes. Why is in the section on the floor below.
 
 **The order does not measurably matter.** Two orders for choosing which pair to merge first, *age over size* and *smallest first*, both defined under the rule below, came out at 43.7% and 46.8% found, which is inside the small model's own run-to-run noise. The order is a parameter, and I pick it by reasoning, not by data.
 
@@ -135,10 +135,10 @@ The names:
 
 | | |
 |---|---|
-| $W$ | the context window, in tokens |
-| $t$ | the most a line may be, about 60 tokens |
-| $B$ | the budget: the most the rendered view may occupy, in tokens. $B/t$ lines |
-| $L$ | the low-water mark settle merges down to, $B/2$ |
+| $C$ | the model's effective quality cap, in tokens |
+| $t$ | the token budget per line, 85 tokens (280-byte title cap plus fold prefix and line range) |
+| $b$ | the line budget: $\min(\text{cover-max-lines},\; \lfloor \lfloor C / 20 \rfloor / 85 \rfloor)$, default ceiling 128 lines (~10k–11k tokens, $B = b \cdot t$) |
+| $l$ | the low-water mark settle merges down to, $\lfloor b / 2 \rfloor$ (default 64 lines, $L = l \cdot t$) |
 | $R$ | the largest block whose line is written from its titles, 16 |
 | rank | a strict order on mergeable pairs, saying which merges first. A policy, chosen below |
 
@@ -146,7 +146,7 @@ Four things to notice.
 
 **Close is the only event that touches the cover.** A close has already rewritten the tail, and the cover sits right in front of it, so a merge made during the same settle costs only the rest of the cover.
 
-**A line is written only when settle is about to merge the block.** No measured session has needed a merge at the budget below, so a line written early would usually never be shown, and it costs real output tokens. Lazy writing means every line that exists is a line that was displayed.
+**A line is written only when the view needs it.** Short sessions (up to 128 folds at the default ceiling) never merge at all, so writing a line eagerly for every pair would mostly produce lines that are never shown, and each line costs real output tokens.
 
 **Settle never invents and never drops.** A pair whose parent has no line yet is written first, then merged. If no pair can be merged, the view is reported as stuck, and every unit stays.
 
@@ -160,23 +160,24 @@ The obvious stopping point is "just under $B$". It is wrong. One close later the
 Lines in the view against closes, with a budget of 8 lines. Top: settle to just under $B$, and the view moves on every close. Bottom: settle to $L = B/2$, and the next $B/(2t)$ closes touch nothing. Each dot is one edit to the cover.
 {{< /fc >}}
 
-Settling to $L = B/2$ leaves half the budget free, so the next settle is at least $B/(2t)$ closes away. Over $n$ closes the cover is edited at most $2nt/B$ times. With a 270k-token window, a budget of a tenth of it, and $t \approx 60$, that is about 225 closes between edits. The two thresholds are different on purpose. It is hysteresis.
+Settling to $l = \lfloor b / 2 \rfloor$ leaves half the budget free, so the next settle is at least $\lfloor b / 2 \rfloor$ closes away. Over $n$ closes the cover is edited at most $2n / b$ times. At the default ceiling of $b = 128$ lines ($l = 64$), that is 64 closes between edits — roughly eight cover rewrites across a 581-unit session. The two thresholds are different on purpose. It is hysteresis.
 
 ### The floor
 
-A view cannot have fewer lines than the one-bits of $n$, and in the worst case, $n = 2^d - 1$, that is $d = \lfloor \log_2 n \rfloor + 1$ lines. If $L$ is below that, settle merges everything it can and still stops above $L$, a few lines under $B$. Then the next few closes push it over again. That is where the 94 rewrites at a 2 KB cap came from: $455 = 111000111_2$ needs six lines just for its trees, and a 2 KB cap held about ten. The condition is
+A view cannot have fewer lines than the one-bits of $n$, and in the worst case, $n = 2^d - 1$, that is $d = \lfloor \log_2 n \rfloor + 1$ lines. If $l$ is below that, settle merges everything it can and still stops above $l$, a few lines under $b$. Then the next few closes push it over again. That is where the 94 rewrites at a 2 KB cap came from: $455 = 111000111_2$ needs six lines just for its trees, and a 2 KB cap held about ten. The condition is
 
-$$B \geq 2\,(\lfloor \log_2 n \rfloor + 1)\, t$$
+$$b \geq 2\,(\lfloor \log_2 n \rfloor + 1)$$
 
-which is about 1,400 tokens for $n < 4096$. A budget of a tenth of the window is twenty times that, so the floor never binds. It says what a budget must not be.
+which is 26 lines (~2,200 tokens at $t = 85$) for $n < 4096$. The 128-line ceiling is five times that, so the floor never binds at ordinary caps. It says what a budget must not be.
 
 ### The constants
 
 | constant | value | why |
 |---|---|---|
-| $B$ | $0.1 \cdot W$ | under 1% of the session's spend at that size, and every measured session fits in it unmerged. A fraction scales with the window; a byte count does not |
-| $L$ | $B/2$ | hysteresis: at most $2nt/B$ edits over $n$ closes |
-| floor | $B \geq 2(\lfloor \log_2 n \rfloor + 1)\,t$ | below it the cover is rewritten every few closes |
+| $t$ | 85 tokens | measured ~250 B title plus fold prefix and line range (~80–95 tokens); 60–70 undercounts |
+| $b$ | $\min(128,\; \lfloor \lfloor 0.05 \cdot C \rfloor / 85 \rfloor)$ lines | sits at the 32 KB (~120 lines, 64%) knee of the locate curve and keeps sessions up to 512 folds at width $\leq 4$ (62%, above the width-8 cliff at 40%), while capping the cover at ~10k–11k tokens so large caps do not push prompts over 200k tiers; configurable via `cover-max-lines`, and scales down on small $C$ |
+| $l$ | $\lfloor b / 2 \rfloor$ | hysteresis: at least 64 closes between edits at the default ceiling (at most $2n / b$ edits over $n$ closes) |
+| floor | $b \geq 2(\lfloor \log_2 n \rfloor + 1)$ | below it the cover is rewritten every few closes (26 lines for $n < 4096$) |
 | $R$ | 16 | it only bounds the writer's prompt; no other value was tried |
 
 ### Rank
@@ -238,7 +239,7 @@ The three mechanisms stack, and each is cheaper than the next because it fires l
 | merge | a close pushes the cover over $B$ | the cover, down to $B/2$ | a cheap model, from inputs that never change, once per block |
 | compaction | the tail alone nears the window | the tail | the main model, from the tail, one call |
 
-An ultra-long session is one where the third row never fires. In the 455-unit session neither the second nor the third did: its 82 KB of titles fit under the budget without a single merge, and no unit grew to the window on its own.
+An ultra-long session is one where the third row never fires. Under the 128-line ceiling, the second row keeps even a 581-unit session's cover between 64 and 128 lines (~5k–11k tokens, mostly width-2 and width-4 blocks), leaving almost the entire window for the open unit so compaction stays the rare emergency path it was meant to be.
 
 ## What I don't know yet
 
